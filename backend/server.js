@@ -2,6 +2,8 @@ import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 import { GoogleGenerativeAI } from "@google/generative-ai";
+import jwt from "jsonwebtoken";
+import nodemailer from "nodemailer";
 
 dotenv.config();
 
@@ -10,6 +12,130 @@ const PORT = process.env.PORT || 5000;
 
 app.use(cors());
 app.use(express.json());
+
+// In-memory OTP storage (email -> { otp, expiresAt })
+const OTP_STORE = new Map();
+
+// Helper function to send email OTP
+async function sendOTPEmail(email, otp) {
+  const host = process.env.SMTP_HOST;
+  const port = process.env.SMTP_PORT || 587;
+  const user = process.env.SMTP_USER;
+  const pass = process.env.SMTP_PASS;
+  const from = process.env.SMTP_FROM || `"Prompt Lab Auth" <noreply@promptlab.com>`;
+
+  // Fallback to mock mode if credentials are not specified
+  if (!host || !user || !pass) {
+    console.log("\n============================================");
+    console.log(`[MOCK EMAIL] OTP for ${email} is: ${otp}`);
+    console.log("============================================\n");
+    return { isMock: true };
+  }
+
+  const transporter = nodemailer.createTransport({
+    host,
+    port,
+    secure: port == 465,
+    auth: { user, pass }
+  });
+
+  const htmlContent = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #1E294B; background-color: #0A0E1A; color: #E2E8F0; border-radius: 8px;">
+      <h2 style="color: #3B82F6; text-align: center;">Prompt Capability Lab</h2>
+      <p>Hello,</p>
+      <p>Your one-time verification code is below. It is valid for 5 minutes:</p>
+      <div style="text-align: center; margin: 30px 0;">
+        <span style="font-size: 32px; font-weight: bold; letter-spacing: 5px; color: #10B981; background: #121A2E; padding: 10px 20px; border: 1px solid #1E294B; border-radius: 4px;">${otp}</span>
+      </div>
+      <p>If you did not request this code, you can safely ignore this email.</p>
+      <hr style="border: 0; border-top: 1px solid #1E294B; margin: 20px 0;">
+      <p style="font-size: 12px; color: #64748B; text-align: center;">This is an automated message, please do not reply.</p>
+    </div>
+  `;
+
+  await transporter.sendMail({
+    from,
+    to: email,
+    subject: `Verification Code: ${otp}`,
+    html: htmlContent
+  });
+
+  return { isMock: false };
+}
+
+// Authentication validation middleware
+const requireAuth = (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return res.status(401).json({ error: "Authentication required. Please log in." });
+  }
+
+  const token = authHeader.split(" ")[1];
+  const jwtSecret = process.env.JWT_SECRET || "super_secret_prompt_lab_key_123!";
+
+  try {
+    const decoded = jwt.verify(token, jwtSecret);
+    req.user = decoded;
+    next();
+  } catch (err) {
+    return res.status(401).json({ error: "Invalid or expired token. Please log in again." });
+  }
+};
+
+// Route to request a 6-digit login OTP
+app.post("/api/auth/send-otp", async (req, res) => {
+  const { email } = req.body;
+  if (!email || !email.includes("@")) {
+    return res.status(400).json({ error: "Please provide a valid email address." });
+  }
+
+  const otp = Math.floor(100000 + Math.random() * 900000).toString();
+  const expiresAt = Date.now() + 5 * 60 * 1000; // 5 minutes expiry
+
+  OTP_STORE.set(email.toLowerCase(), { otp, expiresAt });
+
+  try {
+    const result = await sendOTPEmail(email, otp);
+    res.json({ 
+      success: true, 
+      message: result.isMock ? "OTP generated in Mock Mode (check server console)." : "OTP sent to your email.",
+      isMock: result.isMock 
+    });
+  } catch (err) {
+    console.error("Failed to send OTP:", err);
+    res.status(500).json({ error: "Failed to send email. Please check your SMTP settings or try again." });
+  }
+});
+
+// Route to verify the OTP and return JWT session token
+app.post("/api/auth/verify-otp", async (req, res) => {
+  const { email, otp } = req.body;
+  if (!email || !otp) {
+    return res.status(400).json({ error: "Email and verification code are required." });
+  }
+
+  const entry = OTP_STORE.get(email.toLowerCase());
+  if (!entry) {
+    return res.status(400).json({ error: "No verification code requested for this email." });
+  }
+
+  if (Date.now() > entry.expiresAt) {
+    OTP_STORE.delete(email.toLowerCase());
+    return res.status(400).json({ error: "Verification code has expired. Please request a new one." });
+  }
+
+  if (entry.otp !== otp.trim()) {
+    return res.status(400).json({ error: "Invalid verification code. Please try again." });
+  }
+
+  // OTP verified, clear it from memory and issue JWT
+  OTP_STORE.delete(email.toLowerCase());
+
+  const jwtSecret = process.env.JWT_SECRET || "super_secret_prompt_lab_key_123!";
+  const token = jwt.sign({ email: email.toLowerCase() }, jwtSecret, { expiresIn: "7d" });
+
+  res.json({ success: true, token, email: email.toLowerCase() });
+});
 
 const SCENARIOS = {
   "travel": {
@@ -63,7 +189,7 @@ function cleanJSONString(str) {
   return cleaned.trim();
 }
 
-app.post("/api/evaluate", async (req, res) => {
+app.post("/api/evaluate", requireAuth, async (req, res) => {
   const { userPrompt, scenarioId } = req.body;
 
   if (!userPrompt || !scenarioId) {
@@ -477,7 +603,7 @@ Schema:
 });
 
 // Endpoint to fetch scenarios directly
-app.get("/api/scenarios", (req, res) => {
+app.get("/api/scenarios", requireAuth, (req, res) => {
   res.json(SCENARIOS);
 });
 

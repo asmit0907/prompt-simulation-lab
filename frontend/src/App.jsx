@@ -29,6 +29,17 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState(null);
   const [copied, setCopied] = useState(false);
 
+  // Authentication State
+  const [token, setToken] = useState(() => localStorage.getItem("prompt_lab_token") || null);
+  const [isAuthenticated, setIsAuthenticated] = useState(() => !!localStorage.getItem("prompt_lab_token"));
+  const [emailInput, setEmailInput] = useState("");
+  const [otpInput, setOtpInput] = useState("");
+  const [otpSent, setOtpSent] = useState(false);
+  const [isSendingOtp, setIsSendingOtp] = useState(false);
+  const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
+  const [authError, setAuthError] = useState(null);
+  const [resendTimer, setResendTimer] = useState(0);
+
   // Theme management: defaults to dark mode
   const [isDarkMode, setIsDarkMode] = useState(() => {
     const saved = localStorage.getItem("theme");
@@ -38,6 +49,17 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem("theme", isDarkMode ? "dark" : "light");
   }, [isDarkMode]);
+
+  // Expiry Resend Countdown timer
+  useEffect(() => {
+    let timer;
+    if (resendTimer > 0) {
+      timer = setInterval(() => {
+        setResendTimer((prev) => prev - 1);
+      }, 1000);
+    }
+    return () => clearInterval(timer);
+  }, [resendTimer]);
 
   // Reset evaluation status when scenario changes
   const handleScenarioChange = (e) => {
@@ -54,6 +76,82 @@ export default function App() {
     setErrorMessage(null);
   };
 
+  const handleSendOtp = async (e) => {
+    e.preventDefault();
+    if (!emailInput || !emailInput.includes("@")) {
+      setAuthError("Please enter a valid email address.");
+      return;
+    }
+    setIsSendingOtp(true);
+    setAuthError(null);
+    try {
+      const backendUrl = import.meta.env.VITE_BACKEND_URL || "http://localhost:5000";
+      const response = await fetch(`${backendUrl}/api/auth/send-otp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: emailInput })
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "Failed to send verification code.");
+      }
+      setOtpSent(true);
+      setResendTimer(60);
+      if (data.isMock) {
+        setAuthError(`[DEV NOTICE] Mock OTP code has been printed to the backend console logs.`);
+      }
+    } catch (err) {
+      console.error(err);
+      setAuthError(err.message || "Something went wrong.");
+    } finally {
+      setIsSendingOtp(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e) => {
+    e.preventDefault();
+    if (!otpInput || otpInput.trim().length !== 6) {
+      setAuthError("Please enter the 6-digit verification code.");
+      return;
+    }
+    setIsVerifyingOtp(true);
+    setAuthError(null);
+    try {
+      const backendUrl = import.meta.env.VITE_BACKEND_URL || "http://localhost:5000";
+      const response = await fetch(`${backendUrl}/api/auth/verify-otp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: emailInput, otp: otpInput })
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || "Verification failed.");
+      }
+      localStorage.setItem("prompt_lab_token", data.token);
+      localStorage.setItem("prompt_lab_email", data.email);
+      setToken(data.token);
+      setIsAuthenticated(true);
+      setOtpSent(false);
+      setOtpInput("");
+    } catch (err) {
+      console.error(err);
+      setAuthError(err.message || "Verification failed. Please try again.");
+    } finally {
+      setIsVerifyingOtp(false);
+    }
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem("prompt_lab_token");
+    localStorage.removeItem("prompt_lab_email");
+    setToken(null);
+    setIsAuthenticated(false);
+    setEmailInput("");
+    setOtpSent(false);
+    setAuthError(null);
+    setEvaluationResult(null);
+  };
+
   const handleEvaluate = async () => {
     if (!userPrompt.trim()) {
       setErrorMessage("Please write, edit, or select a sample prompt to evaluate.");
@@ -64,16 +162,23 @@ export default function App() {
     setEvaluationResult(null);
 
     try {
-      const response = await fetch("http://localhost:5000/api/evaluate", {
+      const backendUrl = import.meta.env.VITE_BACKEND_URL || "http://localhost:5000";
+      const response = await fetch(`${backendUrl}/api/evaluate`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`
         },
         body: JSON.stringify({
           userPrompt,
           scenarioId: selectedScenario.id,
         }),
       });
+
+      if (response.status === 401) {
+        handleLogout();
+        throw new Error("Your session has expired. Please log in again.");
+      }
 
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}));
@@ -138,6 +243,161 @@ export default function App() {
     prefillBtn: isDarkMode ? "hover:bg-slate-900 text-slate-300" : "hover:bg-slate-100 text-slate-600"
   };
 
+  if (!isAuthenticated) {
+    return (
+      <div className={`min-h-screen ${theme.bg} flex flex-col justify-center items-center selection:bg-cyan-500 selection:text-darkBg transition-colors duration-300 relative px-4`}>
+        {/* Top Banner Grid background */}
+        <div className={`absolute inset-0 ${theme.grid} bg-[size:24px_24px] pointer-events-none`} />
+
+        {/* Login Card */}
+        <div className={`relative w-full max-w-md p-8 rounded-2xl border ${theme.panel} z-10 transition-all duration-300`}>
+          <div className="flex flex-col items-center mb-8">
+            <div className="p-3 bg-gradient-to-br from-accentBlue to-accentCyan rounded-2xl shadow-lg shadow-cyan-500/10 flex items-center justify-center mb-4">
+              <Sparkles className="w-8 h-8 text-white animate-pulse" />
+            </div>
+            <h1 className={`text-2xl font-extrabold tracking-tight ${theme.textTitle} text-center font-sans`}>
+              Prompting Capability Assessment Lab
+            </h1>
+            <p className={`text-xs ${theme.textSub} text-center mt-2`}>
+              Sign in using passwordless Email OTP verification
+            </p>
+          </div>
+
+          {authError && (
+            <div className={`p-4 mb-6 rounded-xl border flex items-start gap-3 ${
+              authError.includes("[DEV NOTICE]")
+                ? (isDarkMode ? "bg-blue-500/10 border-blue-500/30 text-blue-300" : "bg-blue-50 border-blue-200 text-blue-700")
+                : (isDarkMode ? "bg-rose-500/10 border-rose-500/30 text-rose-300" : "bg-rose-50 border-rose-200 text-rose-700")
+            }`}>
+              <AlertCircle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+              <p className="text-xs leading-relaxed font-semibold">{authError}</p>
+            </div>
+          )}
+
+          {!otpSent ? (
+            <form onSubmit={handleSendOtp} className="space-y-5">
+              <div>
+                <label className={`block text-xs font-bold ${theme.textTitle} mb-2 uppercase tracking-wider`}>
+                  Email Address
+                </label>
+                <input
+                  type="email"
+                  required
+                  placeholder="name@company.com"
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  className={`w-full p-3.5 rounded-xl border text-sm focus:outline-none transition-all duration-200 ${theme.input}`}
+                />
+              </div>
+
+              {/* Day/Night Theme Toggle for Login screen */}
+              <div className="flex justify-between items-center pt-2">
+                <button
+                  type="button"
+                  onClick={() => setIsDarkMode(!isDarkMode)}
+                  className={`p-2.5 rounded-lg border transition-all ${
+                    isDarkMode 
+                      ? "bg-slate-900/50 border-borderDark text-amber-400 hover:bg-slate-800" 
+                      : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50 shadow-sm"
+                  }`}
+                  title={isDarkMode ? "Switch to Day Theme" : "Switch to Night Theme"}
+                >
+                  {isDarkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4 text-[#334155]" />}
+                </button>
+                
+                <button
+                  type="submit"
+                  disabled={isSendingOtp}
+                  className={`px-6 py-3 bg-[#7C3AED] hover:bg-[#6D28D9] text-white font-bold rounded-xl flex items-center justify-center gap-2 text-sm shadow-lg shadow-purple-500/20 active:scale-95 transition-all duration-150 disabled:opacity-50 disabled:pointer-events-none`}
+                >
+                  {isSendingOtp ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      Sending Code...
+                    </>
+                  ) : (
+                    <>
+                      <Send className="w-4 h-4" />
+                      Send OTP Code
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={handleVerifyOtp} className="space-y-5">
+              <div>
+                <div className="flex justify-between items-center mb-2">
+                  <label className={`block text-xs font-bold ${theme.textTitle} uppercase tracking-wider`}>
+                    Enter 6-Digit Code
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOtpSent(false);
+                      setAuthError(null);
+                    }}
+                    className="text-xs text-blue-500 hover:underline font-semibold"
+                  >
+                    Change Email
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  required
+                  maxLength={6}
+                  placeholder="123456"
+                  value={otpInput}
+                  onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, ""))}
+                  className="w-full p-3.5 rounded-xl border text-center font-mono text-xl font-bold tracking-widest focus:outline-none transition-all duration-200"
+                  style={{
+                    backgroundColor: isDarkMode ? "rgba(15, 23, 42, 0.6)" : "#f8fafc",
+                    borderColor: isDarkMode ? "#1E294B" : "#cbd5e1",
+                    color: isDarkMode ? "#E2E8F0" : "#0F172A"
+                  }}
+                />
+                <p className={`text-[11px] ${theme.textSub} mt-2 text-center`}>
+                  Sent to <span className="font-bold">{emailInput}</span>. Code expires in 5 minutes.
+                </p>
+              </div>
+
+              <div className="flex flex-col gap-3 pt-2">
+                <button
+                  type="submit"
+                  disabled={isVerifyingOtp}
+                  className="w-full py-3 bg-[#7C3AED] hover:bg-[#6D28D9] text-white font-bold rounded-xl flex items-center justify-center gap-2 text-sm shadow-lg shadow-purple-500/20 active:scale-95 transition-all duration-150 disabled:opacity-50"
+                >
+                  {isVerifyingOtp ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      Verifying Code...
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 className="w-4 h-4" />
+                      Verify & Sign In
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={resendTimer > 0 || isSendingOtp}
+                  onClick={handleSendOtp}
+                  className={`w-full py-2.5 rounded-xl border text-xs font-semibold hover:bg-slate-900/10 dark:hover:bg-slate-900/50 transition-all ${
+                    isDarkMode ? "border-borderDark text-slate-400" : "border-slate-200 text-slate-600 shadow-sm"
+                  } disabled:opacity-50`}
+                >
+                  {resendTimer > 0 ? `Resend Code in ${resendTimer}s` : "Resend OTP Code"}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className={`min-h-screen ${theme.bg} flex flex-col selection:bg-cyan-500 selection:text-darkBg transition-colors duration-300 relative`}>
       {/* Top Banner Grid background */}
@@ -161,6 +421,13 @@ export default function App() {
           </div>
 
           <div className="flex items-center space-x-3">
+            {/* Logged in User Badge */}
+            <span className={`text-xs px-3 py-2 rounded-lg border hidden md:inline-flex items-center gap-1.5 transition-colors ${
+              isDarkMode ? "border-borderDark bg-slate-950/40 text-slate-400" : "border-slate-100 bg-slate-50 text-slate-600 shadow-sm"
+            }`}>
+              {localStorage.getItem("prompt_lab_email")}
+            </span>
+
             {/* Day/Night Theme Toggle */}
             <button
               onClick={() => setIsDarkMode(!isDarkMode)}
@@ -183,6 +450,18 @@ export default function App() {
               <HelpCircle className="w-3.5 h-3.5" />
               <span>Framework Guide</span>
             </a>
+
+            {/* Logout Button */}
+            <button
+              onClick={handleLogout}
+              className={`text-xs px-3 py-2 rounded-lg border font-semibold flex items-center gap-1.5 transition-colors ${
+                isDarkMode 
+                  ? "border-borderDark bg-slate-900/50 hover:bg-slate-800 text-rose-400 hover:text-rose-300" 
+                  : "border-slate-200 bg-white hover:bg-slate-50 text-rose-600 hover:text-rose-500 shadow-sm"
+              }`}
+            >
+              <span>Logout</span>
+            </button>
           </div>
         </div>
       </header>
